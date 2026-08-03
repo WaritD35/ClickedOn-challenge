@@ -16,6 +16,7 @@ export interface GenerateResult {
 }
 
 const MAX_REVISIONS = 3;
+const MAX_STREAM_ATTEMPTS = 3;
 
 /**
  * Runs one content-generation pass: stream a draft, extract it, revise until it
@@ -29,20 +30,41 @@ export async function generate(input: GenerateInput): Promise<GenerateResult> {
   const state: MockState = { calls: 0 };
 
   // The model call can fail transiently (rate limits) or return a truncated
-  // stream. Right now a single hiccup takes down the whole run.
-  const text = await mockStream(input.behavior, state);
-  extractJson(text);
+  // stream. Retry a few times before treating the draft as unrecoverable.
+  let hasDraft = false;
+  for (let streamAttempt = 1; streamAttempt <= MAX_STREAM_ATTEMPTS; streamAttempt += 1) {
+    try {
+      const text = await mockStream(input.behavior, state);
+      extractJson(text);
+      hasDraft = true;
+      break;
+    } catch {
+      if (streamAttempt === MAX_STREAM_ATTEMPTS) {
+        return { status: "error", attempts: 0 };
+      }
+    }
+  }
+
+  if (!hasDraft) {
+    return { status: "error", attempts: 0 };
+  }
 
   // Revise until the draft passes review.
   let attempt = 0;
-  while (!input.reviewPasses(attempt) && attempt < 50) {
+  while (!input.reviewPasses(attempt) && attempt < MAX_REVISIONS) {
     attempt += 1;
   }
 
+  if (!input.reviewPasses(attempt)) {
+    return { status: "error", attempts: attempt };
+  }
+
   // Kick off the next stage and return.
-  void input.advanceToNextStage().catch(() => {
-    /* ignored */
-  });
+  try {
+    await input.advanceToNextStage();
+  } catch {
+    return { status: "error", attempts: attempt };
+  }
 
   return { status: "ok", attempts: attempt };
 }
